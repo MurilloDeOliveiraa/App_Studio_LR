@@ -21,6 +21,48 @@ import privacidade from "./pages/privacidade.html";
 // categorias que o formulario de agendamento aceita
 const CATEGORIAS = ["Estética", "Nail Design", "Lash Design", "Sobrancelhas"];
 
+// acima disso, o lead continua sendo salvo, mas o aviso no Telegram nao e enviado (protecao contra spam)
+const LIMITE_AVISOS_POR_MINUTO = 5;
+
+// mostra so os 4 ultimos digitos do celular: "*****-1234"
+function mascararCelular(celular: string): string {
+	const digitos = celular.replace(/\D/g, "");
+	if (digitos.length < 4) return "***";
+	return `*****-${digitos.slice(-4)}`;
+}
+
+// Avisa no Telegram que chegou um lead novo.
+// Nunca lanca erro e nunca registra token, nome ou celular nos logs: so um texto fixo e o status.
+async function avisarTelegram(env: Env, nome: string, celular: string, categoria: string): Promise<void> {
+	try {
+		if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
+
+		// conta os leads do ultimo minuto (inclui o que acabou de ser salvo)
+		const desde = new Date(Date.now() - 60_000).toISOString();
+		const resultado = await env.db_binding
+			.prepare("SELECT COUNT(*) AS total FROM Leads WHERE consentido_em >= ?")
+			.bind(desde)
+			.first<{ total: number }>();
+		if ((resultado?.total ?? 0) > LIMITE_AVISOS_POR_MINUTO) return;
+
+		// texto puro (sem parse_mode), sem quebras de linha vindas do visitante e com tamanho limitado
+		const nomeLimpo = nome.replace(/\s+/g, " ").slice(0, 60);
+		const texto = `Novo lead!\nCategoria: ${categoria}\nNome: ${nomeLimpo}\nCelular: ${mascararCelular(celular)}`;
+
+		const resposta = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: texto }),
+		});
+		if (!resposta.ok) {
+			console.error("Telegram: falha ao enviar aviso, status", resposta.status);
+		}
+	} catch {
+		// nao registra o erro em si: a mensagem pode conter a URL com o token
+		console.error("Telegram: falha ao enviar aviso");
+	}
+}
+
 export default {
 	async fetch(request, env, ctx): Promise<Response> {
 		const url = new URL(request.url);
@@ -65,6 +107,9 @@ export default {
 				)
 					.bind(nome, celular, categoria, new Date().toISOString())
 					.run();
+
+				// aviso por fora: se o Telegram falhar, o lead ja esta salvo e o visitante nao percebe
+				ctx.waitUntil(avisarTelegram(env, nome, celular, categoria));
 
 				return new Response(JSON.stringify({ ok: true }), {
 					status: 201,
